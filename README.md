@@ -82,7 +82,8 @@ git push origin main
 pre-pushフックが自動で：
 1. Cargo.tomlのバージョンを同期
 2. Gitタグ（v1.0.0）を作成・プッシュ
-3. Dockerイメージをビルド・GHCRへプッシュ
+
+タグがpushされると GitHub Actions（`.github/workflows/docker.yml`）がDockerイメージをビルドし、GHCRへプッシュする。手元の `docker login` は不要。
 
 ## ライセンス
 

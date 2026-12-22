@@ -29,11 +29,14 @@
 
 - VERSIONファイルが変更された場合のみタグ作成
 - タグ作成後、自動でリモートにプッシュ
-- Dockerイメージのビルド＆GHCRへのプッシュも実行
+- Dockerイメージのビルド＆GHCRへのプッシュは、タグのpushを受けてGitHub Actions（docker.yml）が実行
 
 ## トラブルシューティング
 
 ### タグがプッシュされない場合
 1. VERSIONファイルが変更されているか確認
 2. pre-pushフックが実行可能か確認: `ls -la .git/hooks/pre-push`
-3. Dockerログイン状態を確認: `docker login ghcr.io`
+
+### イメージが公開されない場合
+1. 実行結果を確認: `gh run list --workflow docker.yml`
+2. 手動で再実行: `gh workflow run docker.yml`（mainのVERSIONを使う）

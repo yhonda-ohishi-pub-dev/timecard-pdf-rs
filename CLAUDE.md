@@ -17,7 +17,7 @@ MySQLデータベースから直接データを取得してPDFを生成する。
 
 ### リリース自動化
 - VERSIONファイル変更でCargo.toml自動同期（pre-commitフック）
-- git push時にタグ作成＆Dockerイメージビルド・GHCR push（pre-pushフック）
+- git push時にタグ作成（pre-pushフック）→ Dockerイメージのビルド・GHCR pushはGitHub Actions（.github/workflows/docker.yml）
 - 現在バージョン: 0.3.0
 
 ### 検証結果（time_card_allowance）
@@ -93,7 +93,8 @@ echo "0.4.0" > VERSION && git add VERSION && git commit -m "Release 0.4.0" && gi
 - Dockerfile: マルチステージビルド（distroless）
 - docker-compose.yml: 本番デプロイ用
 - .git/hooks/pre-commit: VERSION→Cargo.toml同期
-- .git/hooks/pre-push: タグ作成＆Dockerイメージビルド・push
+- .git/hooks/pre-push: タグ作成
+- .github/workflows/docker.yml: タグpushでDockerイメージをビルド・GHCRへpush（手動実行も可）
 - GHCR: ghcr.io/yhonda-ohishi-pub-dev/timecard-pdf-rs
 
 ## VPN接続
