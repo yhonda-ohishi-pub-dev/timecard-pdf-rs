@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict
 
 # パス設定
-PROJECT_ROOT = Path("/home/yhonda/timecard-pdf-rs")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 COVERAGE_MAP = PROJECT_ROOT / "COVERAGE_MAP.json"
 OUTPUT_FILE = PROJECT_ROOT / "COVERAGE.md"
 
