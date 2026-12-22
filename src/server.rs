@@ -35,8 +35,57 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
+/// 状態確認用ポート。`/health` と `/version` だけを出す。
+/// PDF の口には認証が無いので、コンテナの外から見せるのはこちらだけにする。
+const STATUS_PORT: u16 = 8081;
+
+/// `/version` の応答。更新の見張り (ohishi-exp/smb-watch の timecard-pdf-watch) が読む。
+#[derive(Serialize)]
+struct VersionInfo {
+    name: &'static str,
+    version: &'static str,
+    /// イメージを作ったコミット。手元のビルドでは "unknown"
+    revision: &'static str,
+}
+
+const VERSION_INFO: VersionInfo = VersionInfo {
+    name: env!("CARGO_PKG_NAME"),
+    version: env!("CARGO_PKG_VERSION"),
+    revision: match option_env!("GIT_COMMIT") {
+        Some(v) => v,
+        None => "unknown",
+    },
+};
+
+fn status_router() -> Router {
+    Router::new()
+        .route("/health", get(health_check))
+        .route("/version", get(version))
+}
+
+async fn version() -> Json<VersionInfo> {
+    Json(VERSION_INFO)
+}
+
+/// 状態確認用サーバーを起動する。失敗しても PDF の提供は続ける。
+async fn run_status() {
+    match tokio::net::TcpListener::bind(("0.0.0.0", STATUS_PORT)).await {
+        Ok(listener) => {
+            println!("Status server listening on port {}", STATUS_PORT);
+            if let Err(e) = axum::serve(listener, status_router()).await {
+                eprintln!("Status server failed: {}", e);
+            }
+        }
+        Err(e) => eprintln!("Status server disabled (port {}): {}", STATUS_PORT, e),
+    }
+}
+
 /// HTTPサーバーを起動
 pub async fn run(port: u16) {
+    if port != STATUS_PORT {
+        tokio::spawn(run_status());
+    }
+
     let state = AppState {
         read_db_config: DbConfig::production(),
         write_db_config: DbConfig::docker(),
@@ -49,6 +98,7 @@ pub async fn run(port: u16) {
 
     let app = Router::new()
         .route("/health", get(health_check))
+        .route("/version", get(version))
         .route("/api/pdf", post(generate_pdf))
         .route("/api/pdf-shukei", post(generate_pdf_shukei))
         .layer(cors)
