@@ -52,14 +52,48 @@ impl AllowanceData {
     }
 }
 
+/// 手動入力の始業・終業は time_card_inject に無く、同時刻の time_card_dstate (machine_ip='inject') にある。
+/// PHPの TimeCardInjectTable の hasOne('TimeCardDstate') と同じ結合条件。
+const INJECT_STATE_JOIN: &str = "INNER JOIN time_card_dstate tcd
+                     ON tcd.id = tci.driver_id
+                     AND tcd.datetime = tci.datetime
+                     AND tcd.machine_ip = 'inject'";
+
+/// 打刻（通常 + 手動入力）を時刻順に並べ、日毎の 出勤1/退社1/出勤2/退社2 に振り分ける。
+/// PHPの _makeTimeCardDisplayArray() と同じ規則。
+fn assign_punches(days: &mut [DayRecord], mut punches: Vec<(String, i32)>) {
+    // "YYYY-MM-DD HH:MM:SS" 固定長なので文字列順 = 時刻順
+    punches.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (datetime_str, state) in punches {
+        let Ok(datetime) = NaiveDateTime::parse_from_str(&datetime_str, "%Y-%m-%d %H:%M:%S") else {
+            continue;
+        };
+        let Some(record) = days.get_mut(datetime.day() as usize - 1) else {
+            continue;
+        };
+        // 退社の後の出勤は出勤2、出勤2がある日の退社は退社2
+        let (slots, second) = match state {
+            30 => (&mut record.clock_in, !record.clock_out.is_empty()),
+            31 => (&mut record.clock_out, record.clock_in.len() > 1),
+            _ => continue,
+        };
+        if slots.len() >= 2 {
+            continue;
+        }
+        if second && slots.is_empty() {
+            slots.push(String::new()); // 1 枠目は空
+        }
+        slots.push(datetime.format("%H:%M").to_string());
+    }
+}
+
 /// バッチ取得用の中間データ構造
 /// 複数ドライバーのデータを一括取得し、driver_id別にグループ化
 #[derive(Default)]
 struct BatchTimecardData {
-    /// 打刻データ: driver_id -> [(datetime, state)]
+    /// 打刻データ（手動入力を含む）: driver_id -> [(datetime, state)]
     punches: HashMap<i32, Vec<(String, i32)>>,
-    /// 手動入力: driver_id -> [datetime]
-    injects: HashMap<i32, Vec<String>>,
     /// 休暇データ: driver_id -> [(date, detail)]
     holidays: HashMap<i32, Vec<(String, String)>>,
     /// デジタコがある日: driver_id -> {day}
@@ -281,7 +315,7 @@ impl TimecardDb {
 
         // datetimeを文字列として取得し、手動でパース
         // PHPのnotMatching('TimeCardInject')と同等: injectに存在するdstateを除外
-        let punches: Vec<(String, i32)> = conn.query_map(
+        let mut punches: Vec<(String, i32)> = conn.query_map(
             format!(
                 "SELECT DATE_FORMAT(tcd.datetime, '%Y-%m-%d %H:%i:%s') as dt, tcd.state FROM time_card_dstate tcd
                  WHERE tcd.id = {}
@@ -298,88 +332,22 @@ impl TimecardDb {
             |(datetime, state): (String, i32)| (datetime, state)
         )?;
 
-        // 打刻データを日毎に振り分け
-        for (datetime_str, state) in punches {
-            if let Ok(datetime) = NaiveDateTime::parse_from_str(&datetime_str, "%Y-%m-%d %H:%M:%S") {
-                let day = datetime.day() as usize;
-                if day >= 1 && day <= days.len() {
-                    let time_str = datetime.format("%H:%M").to_string();
-                    let record = &mut days[day - 1];
-
-                    match state {
-                        30 => { // 始業
-                            // PHPロジック: 退勤が既にある場合は出勤[1]に入れる
-                            if !record.clock_out.is_empty() {
-                                // 退勤後の始業 → 出勤[1]
-                                if record.clock_in.len() < 2 {
-                                    if record.clock_in.is_empty() {
-                                        record.clock_in.push(String::new()); // 出勤[0]は空
-                                    }
-                                    record.clock_in.push(time_str);
-                                }
-                            } else {
-                                // 通常: 出勤[0]に追加
-                                if record.clock_in.len() < 2 {
-                                    record.clock_in.push(time_str);
-                                }
-                            }
-                        }
-                        31 => { // 終業
-                            // PHPロジック: 出勤[1]がある場合は退勤[1]に入れる
-                            if record.clock_in.len() > 1 {
-                                // 出勤[1]がある → 退勤[1]
-                                if record.clock_out.len() < 2 {
-                                    if record.clock_out.is_empty() {
-                                        record.clock_out.push(String::new()); // 退勤[0]は空
-                                    }
-                                    record.clock_out.push(time_str);
-                                }
-                            } else {
-                                // 通常: 退勤[0]に追加
-                                if record.clock_out.len() < 2 {
-                                    record.clock_out.push(time_str);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
         // 手動入力データを取得 (time_card_inject)
-        let injects: Vec<String> = conn.query_map(
+        let injects: Vec<(String, i32)> = conn.query_map(
             format!(
-                "SELECT DATE_FORMAT(datetime, '%Y-%m-%d %H:%i:%s') as dt FROM time_card_inject
-                 WHERE driver_id = {}
-                 AND datetime BETWEEN '{}' AND '{}'
-                 ORDER BY datetime",
-                driver.id, start_date, end_date
+                "SELECT DATE_FORMAT(tci.datetime, '%Y-%m-%d %H:%i:%s') as dt, tcd.state
+                 FROM time_card_inject tci
+                 {}
+                 WHERE tci.driver_id = {}
+                 AND tci.datetime BETWEEN '{}' AND '{}'
+                 AND tci.deleted IS NULL",
+                INJECT_STATE_JOIN, driver.id, start_date, end_date
             ),
-            |datetime: String| datetime
+            |(datetime, state): (String, i32)| (datetime, state)
         )?;
 
-        // 手動入力データを日毎に振り分け（出勤/退勤を交互に）
-        for datetime_str in injects {
-            if let Ok(datetime) = NaiveDateTime::parse_from_str(&datetime_str, "%Y-%m-%d %H:%M:%S") {
-                let day = datetime.day() as usize;
-                if day >= 1 && day <= days.len() {
-                    let time_str = datetime.format("%H:%M").to_string();
-                    let record = &mut days[day - 1];
-
-                    // 出勤が少なければ出勤に、そうでなければ退勤に追加
-                    if record.clock_in.len() <= record.clock_out.len() && record.clock_in.len() < 2 {
-                        // 退勤が既にある場合は出勤[1]に入れる（dstate state=30と同じロジック）
-                        if !record.clock_out.is_empty() && record.clock_in.is_empty() {
-                            record.clock_in.push(String::new()); // 出勤[0]は空
-                        }
-                        record.clock_in.push(time_str);
-                    } else if record.clock_out.len() < 2 {
-                        record.clock_out.push(time_str);
-                    }
-                }
-            }
-        }
+        punches.extend(injects);
+        assign_punches(&mut days, punches);
 
         // 休暇データを取得 (daily_report_other_detail)
         let holidays: Vec<(String, String)> = conn.query_map(
@@ -1173,19 +1141,20 @@ impl TimecardDb {
         }
 
         // 2. 手動入力データ（time_card_inject）
-        let injects: Vec<(i32, String)> = conn.query_map(
+        let injects: Vec<(i32, String, i32)> = conn.query_map(
             format!(
-                "SELECT driver_id, DATE_FORMAT(datetime, '%Y-%m-%d %H:%i:%s')
-                 FROM time_card_inject
-                 WHERE driver_id IN ({})
-                 AND datetime BETWEEN '{}' AND '{}'
-                 ORDER BY driver_id, datetime",
-                ids_str, start_date, end_date
+                "SELECT tci.driver_id, DATE_FORMAT(tci.datetime, '%Y-%m-%d %H:%i:%s'), tcd.state
+                 FROM time_card_inject tci
+                 {}
+                 WHERE tci.driver_id IN ({})
+                 AND tci.datetime BETWEEN '{}' AND '{}'
+                 AND tci.deleted IS NULL",
+                INJECT_STATE_JOIN, ids_str, start_date, end_date
             ),
-            |(driver_id, datetime): (i32, String)| (driver_id, datetime)
+            |(driver_id, datetime, state): (i32, String, i32)| (driver_id, datetime, state)
         )?;
-        for (driver_id, datetime) in injects {
-            data.injects.entry(driver_id).or_default().push(datetime);
+        for (driver_id, datetime, state) in injects {
+            data.punches.entry(driver_id).or_default().push((datetime, state));
         }
 
         // 3. 休暇データ（daily_report_other_detail）
@@ -1665,76 +1634,9 @@ impl TimecardDb {
             })
             .collect();
 
-        // 打刻データを日毎に振り分け
+        // 打刻データ（手動入力を含む）を日毎に振り分け
         if let Some(punches) = batch_data.punches.get(&driver.id) {
-            for (datetime_str, state) in punches {
-                if let Ok(datetime) = NaiveDateTime::parse_from_str(datetime_str, "%Y-%m-%d %H:%M:%S") {
-                    let day = datetime.day() as usize;
-                    if day >= 1 && day <= days.len() {
-                        let time_str = datetime.format("%H:%M").to_string();
-                        let record = &mut days[day - 1];
-                        match *state {
-                            30 => { // 始業
-                                // PHPロジック: 退勤が既にある場合は出勤[1]に入れる
-                                if !record.clock_out.is_empty() {
-                                    // 退勤後の始業 → 出勤[1]
-                                    if record.clock_in.len() < 2 {
-                                        if record.clock_in.is_empty() {
-                                            record.clock_in.push(String::new()); // 出勤[0]は空
-                                        }
-                                        record.clock_in.push(time_str);
-                                    }
-                                } else {
-                                    // 通常: 出勤[0]に追加
-                                    if record.clock_in.len() < 2 {
-                                        record.clock_in.push(time_str);
-                                    }
-                                }
-                            }
-                            31 => { // 終業
-                                // PHPロジック: 出勤[1]がある場合は退勤[1]に入れる
-                                if record.clock_in.len() > 1 {
-                                    // 出勤[1]がある → 退勤[1]
-                                    if record.clock_out.len() < 2 {
-                                        if record.clock_out.is_empty() {
-                                            record.clock_out.push(String::new()); // 退勤[0]は空
-                                        }
-                                        record.clock_out.push(time_str);
-                                    }
-                                } else {
-                                    // 通常: 退勤[0]に追加
-                                    if record.clock_out.len() < 2 {
-                                        record.clock_out.push(time_str);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        // 手動入力データを日毎に振り分け
-        if let Some(injects) = batch_data.injects.get(&driver.id) {
-            for datetime_str in injects {
-                if let Ok(datetime) = NaiveDateTime::parse_from_str(datetime_str, "%Y-%m-%d %H:%M:%S") {
-                    let day = datetime.day() as usize;
-                    if day >= 1 && day <= days.len() {
-                        let time_str = datetime.format("%H:%M").to_string();
-                        let record = &mut days[day - 1];
-                        if record.clock_in.len() <= record.clock_out.len() && record.clock_in.len() < 2 {
-                            // 退勤が既にある場合は出勤[1]に入れる（dstate state=30と同じロジック）
-                            if !record.clock_out.is_empty() && record.clock_in.is_empty() {
-                                record.clock_in.push(String::new()); // 出勤[0]は空
-                            }
-                            record.clock_in.push(time_str);
-                        } else if record.clock_out.len() < 2 {
-                            record.clock_out.push(time_str);
-                        }
-                    }
-                }
-            }
+            assign_punches(&mut days, punches.clone());
         }
 
         // 休暇データを備考に設定
@@ -2773,5 +2675,41 @@ mod tests {
         assert_eq!(weekday_to_japanese(Weekday::Sun), "日");
         assert_eq!(weekday_to_japanese(Weekday::Mon), "月");
         assert_eq!(weekday_to_japanese(Weekday::Sat), "土");
+    }
+
+    /// (出勤, 退社) を返す。punches は 2026-12-19 の (時刻, state)
+    fn assign(punches: &[(&str, i32)]) -> (Vec<String>, Vec<String>) {
+        let mut days: Vec<DayRecord> = (1..=31).map(|d| DayRecord::new(d, "土")).collect();
+        let punches = punches.iter().map(|(t, s)| (format!("2026-12-19 {t}:00"), *s)).collect();
+        assign_punches(&mut days, punches);
+        (days[18].clock_in.clone(), days[18].clock_out.clone())
+    }
+
+    #[test]
+    fn test_inject_clock_in_before_clock_out() {
+        // 手動入力 (後ろに足される) の始業が通常の終業より早い → 出勤1
+        let (i, o) = assign(&[("10:56", 31), ("06:32", 30)]);
+        assert_eq!((i, o), (vec!["06:32".into()], vec!["10:56".into()]));
+    }
+
+    #[test]
+    fn test_inject_clock_in_after_clock_out() {
+        // Issue #5: 退社1 の後の始業 → 出勤2
+        let (i, o) = assign(&[("10:56", 31), ("18:00", 30)]);
+        assert_eq!((i, o), (vec!["".into(), "18:00".into()], vec!["10:56".into()]));
+    }
+
+    #[test]
+    fn test_inject_clock_out_only() {
+        // 手動入力の終業だけの日は出勤に入れない
+        let (i, o) = assign(&[("14:34", 31)]);
+        assert_eq!((i, o), (Vec::<String>::new(), vec!["14:34".into()]));
+    }
+
+    #[test]
+    fn test_two_shifts() {
+        let (i, o) = assign(&[("06:00", 30), ("12:00", 31), ("17:00", 31), ("13:00", 30)]);
+        assert_eq!(i, ["06:00", "13:00"]);
+        assert_eq!(o, ["12:00", "17:00"]);
     }
 }
