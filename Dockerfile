@@ -12,6 +12,9 @@ RUN rm -rf src
 # ソースコードとフォントをコピーしてビルド
 COPY src ./src
 COPY fonts ./fonts
+# /version が返すコミット (依存のキャッシュを壊さないよう、ここで受け取る)
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=${GIT_COMMIT}
 RUN touch src/main.rs && cargo build --release
 
 # Stage 2: Runtime (debian-slim - zlib含む)
@@ -27,8 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ビルド済みバイナリをコピー
 COPY --from=builder /app/target/release/timecard-pdf-rs /timecard-pdf-rs
 
-# HTTPサーバーポート
-EXPOSE 8080
+# HTTPサーバーポート (8081 は /health と /version だけの状態確認用)
+EXPOSE 8080 8081
 
 # HTTPサーバーモードで起動
 ENTRYPOINT ["/timecard-pdf-rs", "server"]

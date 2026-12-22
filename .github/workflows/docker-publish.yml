@@ -35,6 +35,9 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
             echo "::error::タグ $GITHUB_REF_NAME と VERSION ($tag) が一致しない"; exit 1
           fi
+          # /version は Cargo.toml の版を返すので、ずれたまま公開しない
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ "v$cargo_version" = "$tag" ] || { echo "::error::Cargo.toml ($cargo_version) と VERSION ($tag) が一致しない"; exit 1; }
           echo "TAG=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -47,15 +50,22 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: smoke:local
+          build-args: GIT_COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=amd64
           cache-to: type=gha,scope=amd64,mode=max
 
       # DB 接続なしで /health が返ること
       - name: Smoke test
+        env:
+          TAG: ${{ steps.version.outputs.TAG }}
         run: |
-          docker run -d --name smoke -p 8080:8080 smoke:local
+          docker run -d --name smoke -p 8080:8080 -p 8081:8081 smoke:local
           curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8080/health \
             || { docker logs smoke; exit 1; }
+          curl -fsS http://localhost:8081/version | tee /dev/stderr \
+            | jq -e --arg v "$TAG" --arg r "$GITHUB_SHA" '"v" + .version == $v and .revision == $r'
+          # 状態確認用のポートに PDF の口が出ていないこと
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8081/api/pdf)" = 404 ]
           docker rm -f smoke
 
       - name: Log in to Container Registry
@@ -78,4 +88,5 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.version.outputs.TAG }}
+          build-args: GIT_COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=amd64
