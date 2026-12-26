@@ -18,6 +18,7 @@ pub struct DayRecord {
     pub clock_in: Vec<String>,      // 出勤時刻（最大2回）
     pub clock_out: Vec<String>,     // 退勤時刻（最大2回）
     pub remarks: String,            // 備考（公休、有休等）
+    pub leaves: Vec<String>,        // 休暇データの区分（備考に出さないものも含む。集計用）
     pub detail_st: String,          // 出張マーク（「出」）
     pub is_sunday: bool,            // 日曜日フラグ
     pub is_holiday: bool,           // 祝日・非法定休日フラグ
@@ -41,6 +42,7 @@ impl DayRecord {
             clock_in: Vec::new(),
             clock_out: Vec::new(),
             remarks: String::new(),
+            leaves: Vec::new(),
             detail_st: String::new(),
             is_sunday,
             is_holiday: false,
@@ -184,20 +186,22 @@ impl MonthlyTimecard {
                 summary.total_zangyo += zangyo;
             }
 
-            // 備考から休暇種別をカウント（PHPの_makeTimeCardDisplayArray switch文と同じ）
+            // 休暇種別をカウント（PHPの_makeTimeCardDisplayArray switch文と同じ）
             // TimeCardController.php:2922-2954
-            match day.remarks.as_str() {
-                "公休" | "泊休" | "積置泊休" | "指休" => summary.kyuka += 1,
-                "有休" => summary.yukyu += 1.0,
-                "欠勤" => summary.kekkin += 1,
-                "遅刻" => summary.chikoku += 1,
-                "早退" => summary.soutai += 1,
-                "特休" => summary.tokukyu += 1,
-                "前休" | "後休" | "前休作" | "後休作" => {
-                    // 半休は0.5日（PHPでは前休作/後休作も0.5）
-                    summary.yukyu += 0.5;
+            for leave in &day.leaves {
+                match leave.as_str() {
+                    "公休" | "泊休" | "積置泊休" | "指休" => summary.kyuka += 1,
+                    "有休" => summary.yukyu += 1.0,
+                    "欠勤" => summary.kekkin += 1,
+                    "遅刻" => summary.chikoku += 1,
+                    "早退" => summary.soutai += 1,
+                    "特休" => summary.tokukyu += 1,
+                    "前休" | "後休" | "前休作" | "後休作" => {
+                        // 半休は0.5日（PHPでは前休作/後休作も0.5）
+                        summary.yukyu += 0.5;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
 
             // 日別の手当フラグからカウント

@@ -59,6 +59,36 @@ const INJECT_STATE_JOIN: &str = "INNER JOIN time_card_dstate tcd
                      AND tcd.datetime = tci.datetime
                      AND tcd.machine_ip = 'inject'";
 
+/// 休暇データ (daily_report_other_detail) を日毎の備考に設定する。
+/// PHPの _makeTimeCardDisplayArray() と同じ規則。同じ日に複数あれば連結し、
+/// けん引・家畜などの手当用の区分は備考に出さない。
+/// 「出勤」は打刻欄の 1 枠目に入るので、assign_punches より先に呼ぶこと。
+fn assign_leaves(days: &mut [DayRecord], leaves: &[(String, String)]) {
+    for (date_str, detail) in leaves {
+        let Ok(act_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+            continue;
+        };
+        let Some(record) = days.get_mut(act_date.day() as usize - 1) else {
+            continue;
+        };
+        let label = match detail.as_str() {
+            "出勤" => {
+                record.clock_in.push("*".to_string());
+                record.clock_out.push("*".to_string());
+                ""
+            }
+            "積置泊休" => "泊休",
+            "短時" => "短",
+            "仮乗務" => "仮乗",
+            "有夜勤" => "有夜",
+            "公休" | "有休" | "泊休" | "指休" | "前休" | "後休" | "早退" | "遅刻" | "特休" | "欠勤" => detail,
+            _ => "",
+        };
+        record.remarks.push_str(label);
+        record.leaves.push(detail.clone());
+    }
+}
+
 /// 打刻（通常 + 手動入力）を時刻順に並べ、日毎の 出勤1/退社1/出勤2/退社2 に振り分ける。
 /// PHPの _makeTimeCardDisplayArray() と同じ規則。
 fn assign_punches(days: &mut [DayRecord], mut punches: Vec<(String, i32)>) {
@@ -347,7 +377,6 @@ impl TimecardDb {
         )?;
 
         punches.extend(injects);
-        assign_punches(&mut days, punches);
 
         // 休暇データを取得 (daily_report_other_detail)
         let holidays: Vec<(String, String)> = conn.query_map(
@@ -361,15 +390,8 @@ impl TimecardDb {
             |(act_date, detail): (String, String)| (act_date, detail)
         )?;
 
-        // 休暇データを備考に設定
-        for (date_str, detail) in holidays {
-            if let Ok(act_date) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
-                let day = act_date.day() as usize;
-                if day >= 1 && day <= days.len() {
-                    days[day - 1].remarks = detail;
-                }
-            }
-        }
+        assign_leaves(&mut days, &holidays);
+        assign_punches(&mut days, punches);
 
         // 拘束時間をRustで計算
         // 1. デジタコ版（dtako_events）を計算
@@ -1634,21 +1656,14 @@ impl TimecardDb {
             })
             .collect();
 
+        // 休暇データを備考に設定
+        if let Some(holidays) = batch_data.holidays.get(&driver.id) {
+            assign_leaves(&mut days, holidays);
+        }
+
         // 打刻データ（手動入力を含む）を日毎に振り分け
         if let Some(punches) = batch_data.punches.get(&driver.id) {
             assign_punches(&mut days, punches.clone());
-        }
-
-        // 休暇データを備考に設定
-        if let Some(holidays) = batch_data.holidays.get(&driver.id) {
-            for (date_str, detail) in holidays {
-                if let Ok(act_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-                    let day = act_date.day() as usize;
-                    if day >= 1 && day <= days.len() {
-                        days[day - 1].remarks = detail.clone();
-                    }
-                }
-            }
         }
 
         // 拘束時間をRustで計算（TC_DC + デジタコを合算）
@@ -2711,5 +2726,42 @@ mod tests {
         let (i, o) = assign(&[("06:00", 30), ("12:00", 31), ("17:00", 31), ("13:00", 30)]);
         assert_eq!(i, ["06:00", "13:00"]);
         assert_eq!(o, ["12:00", "17:00"]);
+    }
+
+    /// 2026-12-23 に details を登録したときの、その日の DayRecord を返す
+    fn leave(details: &[&str]) -> DayRecord {
+        let mut days: Vec<DayRecord> = (1..=31).map(|d| DayRecord::new(d, "水")).collect();
+        let leaves: Vec<_> = details.iter().map(|d| ("2026-12-23".to_string(), d.to_string())).collect();
+        assign_leaves(&mut days, &leaves);
+        days.swap_remove(22)
+    }
+
+    #[test]
+    fn test_allowance_details_not_in_remarks() {
+        for detail in ["けん引", "けん引除外", "家畜", "家畜→けん引", "仮出勤"] {
+            assert_eq!(leave(&[detail]).remarks, "", "{detail}");
+        }
+    }
+
+    #[test]
+    fn test_leave_labels() {
+        for (detail, label) in [("公休", "公休"), ("積置泊休", "泊休"), ("短時", "短"), ("仮乗務", "仮乗"), ("有夜勤", "有夜")] {
+            assert_eq!(leave(&[detail]).remarks, label);
+        }
+    }
+
+    #[test]
+    fn test_multiple_leaves_on_same_day() {
+        // 手当用の区分が公休を消さない
+        assert_eq!(leave(&["公休", "けん引除外"]).remarks, "公休");
+        assert_eq!(leave(&["前休", "遅刻"]).remarks, "前休遅刻");
+        assert_eq!(leave(&["前休", "遅刻"]).leaves, ["前休", "遅刻"]);
+    }
+
+    #[test]
+    fn test_shukkin_marks_punch_slots() {
+        let day = leave(&["出勤"]);
+        assert_eq!((day.clock_in, day.clock_out), (vec!["*".to_string()], vec!["*".to_string()]));
+        assert_eq!(day.remarks, "");
     }
 }
